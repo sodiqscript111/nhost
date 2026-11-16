@@ -159,14 +159,6 @@ func (p *Process) run(
 
 			logger.InfoContext(ctx, "updating embeddings", slog.Any("id", id))
 
-			if err := p.hasura.RawQuery(ctx, *config.GetQuery(), vars, &resp); err != nil {
-				logger.ErrorContext(
-					ctx, "error running mutation", slog.String("error", err.Error()),
-				)
-
-				return
-			}
-
 			embeddings, err := p.genEmbeddings(ctx, vv, config.Model)
 			if err != nil {
 				logger.ErrorContext(
