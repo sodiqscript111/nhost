@@ -30,6 +30,8 @@ const permissionAllColumns = "*"
 //     InsertPermission.Columns, UpdatePermission.Columns and the keys of
 //     InsertPermission.Set / UpdatePermission.Set are dropped when no such
 //     column exists on the introspected table (kind=column).
+//   - Select permissions: dropped when their row limit is negative
+//     (kind=select_permission).
 //   - Functions: dropped when absent from objects.Functions (kind=function).
 //   - PostgreSQL computed fields: invalid definitions are dropped individually;
 //     invalid grants and unexecutable computed predicates drop their permission.
@@ -125,6 +127,7 @@ func reconcileTables(
 		cols := columnNameSet(columnNames)
 
 		reconcileColumnConfig(ctx, logger, inc, dbName, t, cols)
+		reconcileSelectPermissionLimits(ctx, logger, inc, dbName, t)
 		reconcilePermissionColumns(ctx, logger, inc, dbName, t, columnNames, cols)
 		reconcileRemoteRelationshipTypes(ctx, logger, inc, dbName, t)
 		reconcileRelationships(ctx, logger, inc, dbName, t, survivingNames)
@@ -324,6 +327,31 @@ func reconcilePermissionColumns(
 			p.Permission.Set, cols,
 		)
 	}
+}
+
+// reconcileSelectPermissionLimits drops select permissions with a negative
+// row limit, which would otherwise render invalid SQL.
+func reconcileSelectPermissionLimits(
+	ctx context.Context,
+	logger *slog.Logger,
+	inc *metadata.Inconsistencies,
+	dbName string,
+	t *metadata.TableMetadata,
+) {
+	t.SelectPermissions = slices.DeleteFunc(
+		slices.Clone(t.SelectPermissions), func(p metadata.SelectPermission) bool {
+			if p.Permission.Limit == nil || *p.Permission.Limit >= 0 {
+				return false
+			}
+
+			inc.RecordPermission(
+				ctx, logger, "select", dbName, t.Table.Schema, t.Table.Name, p.Role,
+				fmt.Sprintf("limit must not be negative, got %d", *p.Permission.Limit),
+			)
+
+			return true
+		},
+	)
 }
 
 func expandPermissionColumns(list, allColumns []string) []string {
