@@ -25,6 +25,40 @@ A database is declared in `databases/databases.yaml`:
 - The driver installs a `constellation_throw_error(msg, code)` helper function at startup, used by permission post-checks.
 - Multiple databases of either kind may coexist; `SchemaComposer` merges them into a single GraphQL schema per role.
 
+### Read replicas
+
+A PostgreSQL source can list read replicas:
+
+```yaml
+- name: default
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url:
+        from_env: HASURA_GRAPHQL_DATABASE_URL
+    read_replicas:
+      - database_url:
+          from_env: HASURA_GRAPHQL_READ_REPLICA_URL
+```
+
+Requests are routed like this:
+
+- **Queries** run on the replicas, taking turns. A query that selects a function marked `VOLATILE` (exposed as a query) runs on the primary, because the function may write.
+- **Subscription polls** run on the replicas too. A replica is only polled when it has replayed everything a previous poll may have delivered, so a subscriber never sees data go back in time. Replicas that do not report a WAL replay position (`pg_last_wal_replay_lsn()` returns NULL) are never polled; a warning is logged when such a replica connects.
+- **Mutations** always run on the primary. Relationship reads made for a mutation's response (remote relationships and grouped aggregates) also run on the primary, so they see the mutation's writes.
+
+**Replicas can be behind the primary.** A query sent right after a mutation in a separate request may not see that mutation's writes yet. This matches Hasura's behavior; read from a mutation's `returning` fields when you need the written data immediately.
+
+When a replica fails, the request runs again on the primary:
+
+- If the replica cannot be reached, its connection is lost, or it reports that it is shutting down, starting up, or out of connections, the request runs on the primary and the replica is left out for 30 seconds. After that, one request tries it again.
+- If the replica cancels a query because of a recovery conflict (SQLSTATE `40001`), the query runs again on the primary.
+- Any other error, such as a failing expression in the query, is returned as is.
+
+A replica that cannot be reached at startup is recorded as a [`read_replica` inconsistency](./inconsistencies.md#read_replica-postgresql--sqlite-source) and retried in the background, starting after 1 second and backing off to once a minute. It starts serving reads as soon as it answers.
+
+Queries on a replica have no time limit by default, so long reporting queries can finish there. To bound them, set `--read-replica-query-timeout` (environment variable `CONSTELLATION_READ_REPLICA_QUERY_TIMEOUT`), for example `30s`. A query that runs longer is cancelled on the replica and run again on the primary; the attempt also never takes more than half of the request's remaining time. Subscription polls on a replica are always limited to 10 seconds.
+
 ## PostgreSQL capabilities
 
 The Postgres dialect enables every capability flag (`connector/sql/graphql/queries/dialect/postgres.go`):
@@ -42,7 +76,9 @@ When adding SQL generation, always go through the `Dialect` interface — never 
 
 ## Tables
 
-PostgreSQL introspection (`connector/sql/postgres/introspect.go`) discovers all non-system schemas and their tables, columns, primary keys, foreign keys, and unique constraints. Tables become visible to GraphQL only when listed in `tables.yaml` and individually tracked.
+PostgreSQL introspection (`connector/sql/postgres/introspect.go`) reads columns,
+primary keys, foreign keys, unique constraints, and standalone unique indexes
+for tracked tables. Track a table in metadata to expose it in GraphQL.
 
 ### Table metadata
 
@@ -144,9 +180,9 @@ select_permissions:
 
 Caveats:
 
-- **No primary key, no foreign keys.** Views don't appear in `pg_constraint`/`pg_index`, so `<view>_by_pk` is not generated and FK-based relationships cannot be auto-detected. Use `manual_configuration` to declare relationships against views.
+- **No primary key, no foreign keys.** Views have neither, so `<view>_by_pk` is not generated and FK-based relationships cannot be auto-detected. Use `manual_configuration` to declare relationships against views.
 - **Mutations are best-effort.** `insert_<view>`, `update_<view>`, `delete_<view>` are generated, but the SQL runs against the view at execution time — PostgreSQL will reject the mutation unless the view is auto-updatable or has `INSTEAD OF` triggers. Materialized views are not writable at all.
-- **No upsert.** `on_conflict` requires an introspected constraint and is omitted when none exist.
+- **No upsert.** Regular views have no primary key, unique constraints, or unique indexes, so their insert fields omit `on_conflict`. Materialized views can have unique indexes but do not expose insert fields.
 - **No write permissions.** Configure only `select_permissions` for matviews and non-updatable views; the other permission blocks will generate fields that fail at runtime.
 
 ### Enum tables
@@ -281,7 +317,8 @@ delete_permissions:
 - Session variables of the form `X-Hasura-*` are extracted from request headers or JWT Hasura claims by `controller/middleware/`.
 - `_eq: X-Hasura-User-Id` substitutes the session variable as a parameterized SQL value.
 - `set` (insert/update) writes column presets — including session variables — on every affected row.
-- **Not enforced:** a per-role `limit` on select permissions, plus `query_root_fields`, `subscription_root_fields`, `backend_only`, and `validate_input`. These parse without error but have no effect — see [hasura-metadata-support.md](./hasura-metadata-support.md).
+- `query_root_fields` and `subscription_root_fields` control which of a table's generated root fields a role can use. Use Hasura operation names such as `select_by_pk`, even when the GraphQL field has a custom name. These lists do not restrict nested relationships or tracked functions that return the table. Control tracked function access with the function's own `permissions`; the table's select filter and column permissions still apply.
+- **Not enforced:** a per-role `limit` on select permissions, plus `backend_only` and `validate_input`. These parse without error but have no effect. See [Hasura metadata support](./hasura-metadata-support.md).
 
 ### Computed fields on tracked tables
 
@@ -292,6 +329,7 @@ PostgreSQL sources serve table-owned `computed_fields` backed by `STABLE` or `IM
 - **Permission rules** can reference computed fields without user arguments in select/update/delete filters and insert/update checks, even when the role cannot select the field.
 - **`SETOF` scalar returns** are limited to `text`, `numeric`, `int4`, `float8`, `bool`, `date`, `uuid`, `jsonb` and `public.citext`. A row with no values returns `null`, and a row with several values fails the request (a mutation is rolled back). Filtering on such a field always fails, sorting by it can drop or repeat rows, and selecting it in an aggregate makes `count`, the other aggregates and `nodes` use one row per returned value.
 - **Custom argument types** (domain, enum, composite, range, multirange and array) are passed as strings in PostgreSQL literal syntax, for example `"{happy}"` for an enum array.
+- **Optional variables in `args`** follow input-presence rules: omitting a variable omits the parameter, allowing its SQL default to apply. A missing required SQL parameter is rejected. Explicit `null` is still passed as SQL NULL rather than activating a default.
 
 Invalid definitions, grants and permission references are dropped rather than served; see [inconsistencies](./inconsistencies.md). Remote-relationship join keys are covered in the [metadata support matrix](./hasura-metadata-support.md), and Hasura differences in [`KNOWN_DIFFERENCES.md`](../../KNOWN_DIFFERENCES.md#computed-fields).
 
@@ -302,6 +340,38 @@ Each tracked table produces three root query fields (names overridable via `cust
 - `<table>` — collection query with `where`, `order_by`, `limit`, `offset`, `distinct_on`.
 - `<table>_by_pk` — single-row lookup by primary key.
 - `<table>_aggregate` — aggregates over the same filter set.
+
+### Variables and optional inputs
+
+Variables can supply complete input objects/lists or appear inside them, including
+comparison objects, `_in`/`_nin` elements, JSONB objects and paths, ordering
+objects/directions, and `distinct_on` columns. Values remain SQL parameters;
+ordering directions and column names still pass their enum/column validation.
+
+Outside mutation selectors, an omitted nullable variable omits the argument or
+input-object field that references it. GraphQL input defaults and SQL
+column/function defaults can then apply. In a nullable list position it
+contributes `null` without shifting later elements. Explicit `null` stays present instead of activating a default; for
+nullable `limit` and `offset` it means no modifier. Missing required variables
+and null at non-null positions are rejected before SQL execution.
+
+**Mutation selector safety:** An omitted variable must not remove a restriction
+from a mutation's `where` input. With `where: {id: {_eq: $id}}` and `$id: String`
+(no default), omitting `$id` rejects the whole request with a `validation-failed`
+error before any mutation executes. This includes nested `_or`/`_and` filters,
+whole comparison objects, relationship filters, `update_<table>_many[].where`
+and `on_conflict.where`, including nested inserts. Input and variable defaults
+still apply. Optional inputs outside these selectors, such as `_set` columns,
+insert columns, ordering, pagination and computed `args`, retain omission
+semantics. Read filters, including mutation `returning` selections, do too.
+
+Explicit `null` is different: `_eq: null` still binds SQL `NULL` and matches no
+rows. Intentional empty filters (`where: {}` or `where: {id: {}}`) remain valid
+and can affect every row the role's permissions allow. Permission filters always
+apply. Declare required selectors as non-null without a default (`$id: String!`)
+to make the requirement explicit to clients. See
+[filter input differences](../../KNOWN_DIFFERENCES.md#filter-input-variables)
+for the remaining differences from Hasura's default null handling.
 
 ### Filter operators
 
@@ -317,7 +387,7 @@ Boolean expression operators per column type (`connector/sql/graphql/schema/inpu
 
 The `_cast` operator wraps a nested boolean expression on the casted scalar type (e.g., `{ data: { _cast: { String: { _ilike: "%foo%" } } } }`).
 
-For PostGIS `geometry` and `geography` columns, `_eq` and `_neq` use the PostGIS `=` semantics. On `geometry` this compares bounding boxes rather than exact geometry equality; use `_st_equals` when you need exact topological equality for geometry values. Spatial `_neq` is emitted as `NOT (<column> = <value>)` for compatibility with PostGIS versions whose `<>`/`!=` geometry operator cannot be resolved.
+For PostGIS `geometry` and `geography` columns, `_eq`, `_neq`, `_in` and `_nin` use the PostGIS `=` semantics. On `geometry` this compares bounding boxes rather than exact geometry equality; use `_st_equals` when you need exact topological equality for geometry values. Spatial `_neq` is emitted as `NOT (<target> = <value>)` and `_nin` as `NOT (<target> = ANY(<values>))` for compatibility with PostGIS versions whose `<>`/`!=` geometry operator cannot be resolved and to avoid implicit geography-to-`bytea` inequality. This applies to columns, spatial `_cast` targets and computed fields. Empty `_in` lists match no rows and empty `_nin` lists match all rows, including rows whose target is SQL `NULL`; a SQL `NULL` target matches neither operator with a non-empty list.
 
 ### `distinct_on`
 
@@ -351,7 +421,8 @@ JSONB mutation operators are produced only when the table has at least one JSONB
 
 ### Upsert (`on_conflict`)
 
-Available when the table has a primary key or unique constraint. The argument structure is:
+The GraphQL schema exposes `on_conflict` on insert fields for tables with a
+primary key, a unique constraint, or a standalone unique index.
 
 ```graphql
 insert_users(
@@ -364,9 +435,15 @@ insert_users(
 )
 ```
 
-- `constraint` is one of the introspected unique/primary key constraints.
+- `constraint` takes a value from the `<table>_constraint` enum.
 - `update_columns: []` becomes `ON CONFLICT ... DO NOTHING`.
 - `where` is optional and scopes the `DO UPDATE`.
+
+For Hasura compatibility, the enum lists standalone unique indexes, including
+partial and expression indexes. PostgreSQL rejects those index names with a
+`constraint does not exist` error because Constellation uses
+`ON CONFLICT ON CONSTRAINT`. For a named upsert target, use a non-deferrable
+primary key or `UNIQUE` constraint.
 
 Generated SQL: `ON CONFLICT ON CONSTRAINT "<name>" DO UPDATE SET col = EXCLUDED.col [WHERE ...]`. Implementation: `connector/sql/graphql/queries/mutation_insert_on_conflict.go`.
 

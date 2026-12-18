@@ -32,6 +32,22 @@ code that actually consumes each field (`connector/sql/graphql/schema`,
 
 Constellation serves computed fields from metadata but does not implement the `*_add_computed_field`/`*_drop_computed_field` metadata operations. Author them in the existing Hasura engine; requests are proxied to it when `--hasura-upstream-url` is set. After a change, check the affected role's schema and a sample query: invalid definitions and grants are dropped on reload (see [inconsistencies](./inconsistencies.md)), and a polled `export_metadata` can show metadata before it is served.
 
+## PostgreSQL mutation sessions
+
+Constellation sets `hasura.user` at the start of each PostgreSQL GraphQL
+mutation transaction. Triggers and functions in that transaction can read it
+with `nullif(current_setting('hasura.user', true), '')::jsonb`.
+
+The JSON object contains the resolved `x-hasura-role` and lowercased session
+variable names. It excludes credentials and JWT role-selection claims. An
+admin-secret request without session headers yields `{"x-hasura-role":"admin"}`.
+The setting is transaction-local. Constellation does not set it for queries,
+subscriptions, or SQLite sources.
+
+This behavior needs no metadata configuration and does not change the GraphQL
+schema. When migrating, test mutations that depend on trigger authorization or
+audit attribution in addition to comparing schemas.
+
 ## How Constellation reads Hasura metadata
 
 Three input shapes, one effective support surface (they all funnel through the
@@ -95,7 +111,7 @@ Constellation's top-level envelope has exactly two keys.
 | `configuration.connection_info.isolation_level` | ⚪ | Dropped. |
 | `configuration.connection_template` | ⚪ | Dynamic connection routing is dropped. |
 | `configuration.connection_set` | ⚪ | Dropped. |
-| `configuration.read_replicas` | ⚪ | No read-replica routing. |
+| `configuration.read_replicas` | 🟡 | PostgreSQL only. Each entry's `database_url` is read; its other `connection_info` fields are ignored like the primary's. See [Read replicas](./postgres-features.md#read-replicas) for routing and staleness. |
 | `configuration.extensions_schema` | ⚪ | Dropped. |
 | `customization.root_fields` (`namespace`, `prefix`, `suffix`) | ✅ | Source-level GraphQL customization. `namespace` wraps every root field under a single field (named `<namespace>`) on each operation type; `prefix`/`suffix` are applied to root field names. |
 | `customization.type_names` (`prefix`, `suffix`) | ✅ | Prepended/appended to every non-builtin type name. Scalars, the `order_by` enum, and `*_comparison_exp` inputs are deliberately left uncustomized to match Hasura, so they still dedup across sources. (`mapping` is remote-schema-only; ignored for databases.) |
@@ -157,9 +173,11 @@ parameterized SQL values.
 | `filter` | ✅ | Row filter; AND-ed into every `WHERE`. Full Hasura boolean-expression syntax. |
 | `allow_aggregations` | ✅ | Gates the `_aggregate` root field for the role. |
 | `limit` | ⚪ | **Not enforced.** A per-role row `limit` is parsed away and has no effect — enforce row caps another way. |
-| `query_root_fields` | ⚪ | Cannot restrict which query root fields a role sees. |
-| `subscription_root_fields` | ⚪ | Same, for subscriptions. |
+| `query_root_fields` | ✅ | Accepts `select`, `select_by_pk`, and `select_aggregate`. Omit the list or use `null` to keep the default roots, or use `[]` to hide this table's generated query roots. An explicit `select_by_pk` or `select_aggregate` without its prerequisites makes the [select permission inconsistent](./inconsistencies.md#select_permission-for-root-allowlists-postgresql--sqlite-source). |
+| `subscription_root_fields` | ✅ | Accepts the same operations plus `select_stream`, independently of query roots. |
 | `computed_fields` | 🟡 | PostgreSQL: grants scalar computed fields to the role. Table-valued fields follow the returned table's select permission and must not be listed. An invalid grant makes the whole select permission inconsistent. SQLite ignores the list. |
+
+Constellation rejects metadata with unknown or unsupported operation names in either list. Valid lists restrict generated table roots, not nested relationships or separately permitted tracked functions. If the role has no query fields across all sources and remote schemas, `no_queries_available` keeps schema introspection available.
 
 ### Insert permission
 

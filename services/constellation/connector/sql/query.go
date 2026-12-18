@@ -9,6 +9,7 @@ import (
 
 	"github.com/nhost/nhost/services/constellation/connector/sql/graphql/queries/core"
 	"github.com/nhost/nhost/services/constellation/connector/sql/graphql/queries/multiplexed"
+	"github.com/nhost/nhost/services/constellation/internal/requestcontext"
 )
 
 // Execute translates a GraphQL operation into SQL and executes it,
@@ -27,12 +28,50 @@ func (c *Connector) Execute(
 		return nil, fmt.Errorf("failed to build query: %w", err)
 	}
 
-	results, err := c.driver.ExecuteOperations(ctx, operations, logger)
+	if operation.Operation == ast.Mutation {
+		ctx = requestcontext.MutationSessionToContext(ctx, requestcontext.MutationSession{
+			Role:      role,
+			Variables: sessionVariables,
+		})
+	}
+
+	results, err := c.executeOperations(ctx, operation, operations, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute operations: %w", err)
 	}
 
 	return results, nil
+}
+
+// executeOperations sends queries to the driver's read path when it has one
+// and everything else, including queries on VOLATILE functions, to the
+// primary.
+func (c *Connector) executeOperations(
+	ctx context.Context,
+	operation *ast.OperationDefinition,
+	operations []core.SQLOperation,
+	logger *slog.Logger,
+) (map[string]any, error) {
+	if operation != nil && operation.Operation == ast.Query &&
+		!c.roots.UsesVolatileFunction(operation) {
+		return c.executeReadOperations(ctx, operations, logger)
+	}
+
+	return c.driver.ExecuteOperations(ctx, operations, logger) //nolint:wrapcheck
+}
+
+// executeReadOperations sends read-only operations to the driver's read path
+// when it has one, unless ctx asks for primary reads so the request sees its
+// own writes.
+func (c *Connector) executeReadOperations(
+	ctx context.Context, operations []core.SQLOperation, logger *slog.Logger,
+) (map[string]any, error) {
+	if reader, ok := c.driver.(readReplicaDriver); ok &&
+		!requestcontext.PrimaryReadsFromContext(ctx) {
+		return reader.ExecuteReadOperations(ctx, operations, logger) //nolint:wrapcheck
+	}
+
+	return c.driver.ExecuteOperations(ctx, operations, logger) //nolint:wrapcheck
 }
 
 // ValidateOperation builds the SQL for the operation and discards it, surfacing
